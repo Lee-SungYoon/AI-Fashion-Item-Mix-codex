@@ -6,8 +6,7 @@ import tailwindcss from '@tailwindcss/vite';
 export default defineConfig(() => {
     return {
       server: {
-        port: 3004,
-        strictPort: true,
+        port: 3003,
         host: '0.0.0.0',
       },
       plugins: [
