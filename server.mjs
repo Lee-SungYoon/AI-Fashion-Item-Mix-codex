@@ -6,8 +6,12 @@ const port = Number(process.env.PORT || 3003);
 const env = loadEnv('development', root, '');
 const openAiApiKey = process.env.OPENAI_API_KEY || env.OPENAI_API_KEY;
 const TEXT_MODEL = 'gpt-5.6-luna';
-const IMAGE_MODEL = 'gpt-image-2.5-flare';
+const IMAGE_MODEL = 'gpt-image-2';
 const MAX_BODY_BYTES = 80 * 1024 * 1024;
+const REQUEST_TIMEOUT_MS = 120_000;
+const ALLOWED_IMAGE_TYPES = new Set(['png', 'jpeg', 'jpg', 'webp']);
+const ALLOWED_ANALYSIS_TYPES = new Set(['face', 'pose', 'outer', 'top', 'bottom', 'shoes', 'accessory', 'accessory2']);
+const rateLimits = new Map();
 
 const json = (res, status, payload) => {
   res.statusCode = status;
@@ -27,8 +31,39 @@ async function readJson(req) {
 }
 
 function assertDataUrl(value, label) {
-  if (typeof value !== 'string' || !/^data:image\/(png|jpeg|jpg|webp);base64,/i.test(value)) {
+  const match = typeof value === 'string' && value.match(/^data:image\/([^;]+);base64,([A-Za-z0-9+/=]+)$/i);
+  if (!match || !ALLOWED_IMAGE_TYPES.has(match[1].toLowerCase())) {
     throw new Error(`${label} must be a base64 image data URL.`);
+  }
+  if (Buffer.byteLength(match[2], 'base64') > 20 * 1024 * 1024) throw new Error(`${label} exceeds 20MB.`);
+}
+
+function clientAddress(req) {
+  return req.socket.remoteAddress || 'unknown';
+}
+
+function checkRateLimit(req, bucket, max, windowMs) {
+  const key = `${clientAddress(req)}:${bucket}`;
+  const now = Date.now();
+  const current = rateLimits.get(key);
+  if (!current || current.resetAt <= now) {
+    rateLimits.set(key, { count: 1, resetAt: now + windowMs });
+    return true;
+  }
+  if (current.count >= max) return false;
+  current.count += 1;
+  return true;
+}
+
+function verifyOrigin(req) {
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  try {
+    const url = new URL(origin);
+    const host = String(req.headers.host || '').split(':')[0];
+    return url.hostname === host || (['localhost', '127.0.0.1'].includes(url.hostname) && ['localhost', '127.0.0.1'].includes(host));
+  } catch {
+    return false;
   }
 }
 
@@ -41,6 +76,7 @@ async function openAiRequest(path, body) {
       'Content-Type': 'application/json',
     },
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
@@ -79,6 +115,7 @@ function imageInput(imageDataUrl, detail = 'high') {
 
 async function analyzeImage({ imageDataUrl, type }) {
   assertDataUrl(imageDataUrl, 'imageDataUrl');
+  if (!ALLOWED_ANALYSIS_TYPES.has(type)) throw new Error('Unsupported image analysis type.');
   const prompt = `Act as a world-class fashion analyst. Provide an ultra-detailed technical description of this ${type} reference.
 
 If type is 'pose': focus exclusively on skeletal alignment, limb positioning, weight distribution, torso angle, and camera composition.
@@ -103,18 +140,46 @@ Explicitly separate face identity, pose geometry, wardrobe material fidelity, li
 
 async function midjourneyPrompt({ imageDataUrl }) {
   assertDataUrl(imageDataUrl, 'imageDataUrl');
-  const prompt = `Analyze this generated fashion image and return ONLY valid JSON in this exact shape:
-{"positive":"high-quality Midjourney V7 prompt with photography, lighting, composition, and texture details","negative":"comma-separated negative prompt"}`;
+  const prompt = `Analyze this Section 4 generated fashion image with maximum visual fidelity.
+Create one Midjourney-ready positive prompt that recreates the image as closely as possible.
+Describe only visible evidence: identity, face, hair, expression, pose, wardrobe, accessories, materials, colors, lighting, background, camera angle, lens feel, composition, editorial styling, and mood.
+Do not include a negative prompt, --no, version numbers, or version-related parameters. Do not mention image analysis or references.
+Return ONLY valid JSON in this exact shape: {"positive":"..."}`;
   const text = await runTextModel([{ role: 'user', content: [{ type: 'input_text', text: prompt }, imageInput(imageDataUrl)] }]);
   try {
     const parsed = JSON.parse(text.replace(/^```json\s*|\s*```$/g, '').trim());
-    return { positive: String(parsed.positive || ''), negative: String(parsed.negative || '') };
+    return { positive: stripPromptParams(String(parsed.positive || '')) };
   } catch {
-    return { positive: 'High-end fashion editorial --ar 3:4 --v 7.0', negative: 'distorted, low quality' };
+    return { positive: 'High-end photorealistic fashion editorial, precise model identity and pose, detailed wardrobe materials, studio lighting, portrait composition' };
+  }
+}
+
+function stripPromptParams(value) {
+  return value
+    .replace(/\s--(?:v|version|ar|q|quality|style)\s+\S+/gi, '')
+    .replace(/\s--no\b.*$/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+async function klingPrompt({ imageDataUrl }) {
+  assertDataUrl(imageDataUrl, 'imageDataUrl');
+  const prompt = `Analyze this Section 4 generated fashion editorial image and create one Kling Omni image-to-video prompt.
+Preserve the exact identity, face, outfit, accessories, pose, scene, lighting, and composition. Direct one continuous premium fashion-film shot with subtle natural motion only: gentle breathing, a soft blink, a small head or shoulder adjustment, slight fabric settling and hair movement. Use a slow push-in, gentle dolly, or subtle parallax when suitable. Keep all movement physically plausible and restrained. Do not request cuts, scene changes, face morphing, outfit changes, rapid action, negative prompts, labels, markdown, or version parameters.
+Return ONLY valid JSON in this exact shape: {"prompt":"..."}`;
+  const text = await runTextModel([{ role: 'user', content: [{ type: 'input_text', text: prompt }, imageInput(imageDataUrl)] }]);
+  try {
+    const parsed = JSON.parse(text.replace(/^```json\s*|\s*```$/g, '').trim());
+    return { prompt: stripPromptParams(String(parsed.prompt || '')) };
+  } catch {
+    return { prompt: 'One continuous slow-motion fashion editorial shot, gentle breathing and a soft blink, subtle hair and fabric movement, slow camera push-in, preserve the original identity, outfit, lighting, and composition.' };
   }
 }
 
 async function generateFashionMix(params) {
+  if (!params.faceImage || !params.poseImage) throw new Error('Face and pose references are required.');
+  if (!Array.isArray(params.clothingImages) || params.clothingImages.length === 0) throw new Error('At least one clothing item is required.');
+  if (params.clothingImages.length > 6) throw new Error('A maximum of 6 clothing items is supported.');
   const references = [];
   if (params.faceImage) { assertDataUrl(params.faceImage, 'faceImage'); references.push({ image_url: params.faceImage }); }
   if (params.poseImage) { assertDataUrl(params.poseImage, 'poseImage'); references.push({ image_url: params.poseImage }); }
@@ -144,7 +209,7 @@ Additional direction: ${params.additionalPrompt || 'premium studio fashion light
     images: references,
     prompt,
     size: '1024x1536',
-    quality: 'medium',
+    quality: 'high',
     output_format: 'png',
   });
   const image = payload?.data?.[0]?.b64_json;
@@ -157,12 +222,23 @@ async function handleApi(req, res) {
     return json(res, 200, { ok: Boolean(openAiApiKey), provider: 'openai', textModel: TEXT_MODEL, imageModel: IMAGE_MODEL });
   }
   if (req.method !== 'POST') return json(res, 405, { error: { message: 'Method not allowed.' } });
+  if (!verifyOrigin(req)) return json(res, 403, { error: { message: 'Invalid request origin.' } });
   try {
     const body = await readJson(req);
     let result;
-    if (req.url === '/api/analyze-image') result = await analyzeImage(body);
-    else if (req.url === '/api/midjourney-prompt') result = await midjourneyPrompt(body);
-    else if (req.url === '/api/generate-fashion-mix') result = await generateFashionMix(body);
+    if (req.url === '/api/analyze-image') {
+      if (!checkRateLimit(req, 'analyze', 30, 60_000)) return json(res, 429, { error: { message: 'Too many analysis requests.' } });
+      result = await analyzeImage(body);
+    } else if (req.url === '/api/midjourney-prompt') {
+      if (!checkRateLimit(req, 'prompt', 20, 60_000)) return json(res, 429, { error: { message: 'Too many prompt requests.' } });
+      result = await midjourneyPrompt(body);
+    } else if (req.url === '/api/kling-prompt') {
+      if (!checkRateLimit(req, 'kling', 20, 60_000)) return json(res, 429, { error: { message: 'Too many prompt requests.' } });
+      result = await klingPrompt(body);
+    } else if (req.url === '/api/generate-fashion-mix') {
+      if (!checkRateLimit(req, 'generate', 8, 10 * 60_000)) return json(res, 429, { error: { message: 'Too many generation requests.' } });
+      result = await generateFashionMix(body);
+    }
     else return json(res, 404, { error: { message: 'API route not found.' } });
     return json(res, 200, result);
   } catch (error) {

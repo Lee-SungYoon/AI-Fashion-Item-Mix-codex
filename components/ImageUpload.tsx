@@ -18,6 +18,7 @@ const ImageUpload: React.FC<ImageUploadProps> = ({ id, label, data, description,
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (file) onUpload(id, file);
+    e.target.value = '';
   };
 
   return (
@@ -36,6 +37,8 @@ const ImageUpload: React.FC<ImageUploadProps> = ({ id, label, data, description,
           <>
             <img src={data} alt={label} className="w-full h-full object-contain pointer-events-none" />
             <button 
+              type="button"
+              aria-label={`${label} 이미지 삭제`}
               id={`delete-${id}-btn`}
               onClick={(e) => { e.preventDefault(); e.stopPropagation(); onDelete(id); }} 
               className="absolute top-2 right-2 p-1.5 bg-black/60 hover:bg-red-600 text-white rounded-lg border border-white/10 z-10 transition-colors"

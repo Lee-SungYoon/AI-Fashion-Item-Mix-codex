@@ -21,8 +21,12 @@ export async function analyzeImage(base64Data: string, type: string): Promise<st
 
 export async function generateMidjourneyPromptFromImage(
   imageUrl: string,
-): Promise<{ positive: string; negative: string }> {
-  return callApi<{ positive: string; negative: string }>('/api/midjourney-prompt', { imageDataUrl: imageUrl });
+): Promise<{ positive: string }> {
+  return callApi<{ positive: string }>('/api/midjourney-prompt', { imageDataUrl: imageUrl });
+}
+
+export async function generateKlingPromptFromImage(imageUrl: string): Promise<{ prompt: string }> {
+  return callApi<{ prompt: string }>('/api/kling-prompt', { imageDataUrl: imageUrl });
 }
 
 export async function generateFashionMix(params: {

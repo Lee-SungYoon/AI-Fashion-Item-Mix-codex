@@ -1,7 +1,7 @@
 
 import React, { useState, useEffect } from 'react';
 import { ImageSlot, ImageSlotType, GenerationResult } from './types';
-import { analyzeImage, generateFashionMix, generateMidjourneyPromptFromImage } from './services/openaiService';
+import { analyzeImage, generateFashionMix, generateKlingPromptFromImage, generateMidjourneyPromptFromImage } from './services/openaiService';
 import ImageUpload from './components/ImageUpload';
 
 const INITIAL_SLOTS: ImageSlot[] = [
@@ -14,8 +14,42 @@ const CLOTHING_SLOTS: ImageSlot[] = [
   { id: 'top', label: '상의', data: null, description: '', isProcessing: false },
   { id: 'bottom', label: '하의', data: null, description: '', isProcessing: false },
   { id: 'shoes', label: '신발', data: null, description: '', isProcessing: false },
-  { id: 'accessory', label: '악세서리', data: null, description: '', isProcessing: false },
+  { id: 'accessory', label: '악세서리.1', data: null, description: '', isProcessing: false },
+  { id: 'accessory2', label: '악세서리.2', data: null, description: '', isProcessing: false },
 ];
+
+const MAX_IMAGE_DIMENSION = 1800;
+
+function resizeImageForUpload(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('이미지를 읽을 수 없습니다.'));
+    reader.onload = () => {
+      const dataUrl = String(reader.result || '');
+      const image = new Image();
+      image.onerror = () => reject(new Error('이미지를 처리할 수 없습니다.'));
+      image.onload = () => {
+        const scale = Math.min(1, MAX_IMAGE_DIMENSION / Math.max(image.width, image.height));
+        if (scale === 1 && file.size <= 8 * 1024 * 1024) {
+          resolve(dataUrl);
+          return;
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(image.width * scale));
+        canvas.height = Math.max(1, Math.round(image.height * scale));
+        const context = canvas.getContext('2d');
+        if (!context) {
+          resolve(dataUrl);
+          return;
+        }
+        context.drawImage(image, 0, 0, canvas.width, canvas.height);
+        resolve(canvas.toDataURL(file.type === 'image/png' ? 'image/png' : 'image/jpeg', 0.92));
+      };
+      image.src = dataUrl;
+    };
+    reader.readAsDataURL(file);
+  });
+}
 
 export default function App() {
   const [slots, setSlots] = useState<ImageSlot[]>(INITIAL_SLOTS);
@@ -25,8 +59,11 @@ export default function App() {
   const [generationStatus, setGenerationStatus] = useState('Synthesizing Editorial');
   const [isPromptLoading, setIsPromptLoading] = useState(false);
   const [result, setResult] = useState<GenerationResult | null>(null);
-  const [mjPrompt, setMjPrompt] = useState<{ positive: string, negative: string } | null>(null);
+  const [mjPrompt, setMjPrompt] = useState<{ positive: string } | null>(null);
+  const [klingPrompt, setKlingPrompt] = useState<{ prompt: string } | null>(null);
+  const [isKlingLoading, setIsKlingLoading] = useState(false);
   const [copySuccess, setCopySuccess] = useState(false);
+  const [klingCopySuccess, setKlingCopySuccess] = useState(false);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [apiStatus, setApiStatus] = useState<'checking' | 'ready' | 'missing-key' | 'offline'>('checking');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -69,26 +106,22 @@ export default function App() {
       setErrorMsg('이미지 파일은 20MB 이하로 업로드해 주세요.');
       return;
     }
-    const reader = new FileReader();
-    reader.readAsDataURL(file);
-    reader.onload = async () => {
-      try {
-        const base64 = reader.result as string;
-        const setter = ['face', 'pose'].includes(id) ? setSlots : setClothing;
-        setter(prev => prev.map(s => s.id === id ? { ...s, data: base64, isProcessing: true } : s));
-        const description = await analyzeImage(base64, id);
-        setter(prev => prev.map(s => s.id === id ? { ...s, description, isProcessing: false } : s));
-      } catch (err: any) {
+    try {
+      const base64 = await resizeImageForUpload(file);
+      const setter = ['face', 'pose'].includes(id) ? setSlots : setClothing;
+      setter(prev => prev.map(s => s.id === id ? { ...s, data: base64, description: '', isProcessing: true } : s));
+      const description = await analyzeImage(base64, id);
+      setter(prev => prev.map(s => s.id === id ? { ...s, description, isProcessing: false } : s));
+    } catch (err: any) {
         const message = parseErrorMessage(err);
         if (message.includes('RESOURCE_EXHAUSTED')) {
           setErrorMsg('이미지 분석 사용량이 초과되었습니다. 잠시만 기다려 주세요.');
         } else {
           setErrorMsg(`분석 실패: ${message || '이미지를 분석할 수 없습니다.'}`);
         }
-        const setter = ['face', 'pose'].includes(id) ? setSlots : setClothing;
-        setter(prev => prev.map(s => s.id === id ? { ...s, isProcessing: false } : s));
-      }
-    };
+      const setter = ['face', 'pose'].includes(id) ? setSlots : setClothing;
+      setter(prev => prev.map(s => s.id === id ? { ...s, isProcessing: false, description: '' } : s));
+    }
   };
 
   const clearAll = () => {
@@ -97,16 +130,27 @@ export default function App() {
     setAdditionalPrompt('');
     setResult(null);
     setMjPrompt(null);
+    setKlingPrompt(null);
   };
 
   const handleGenerate = async () => {
+    const faceSlot = slots.find(s => s.id === 'face');
+    const poseSlot = slots.find(s => s.id === 'pose');
+    const uploadedClothing = clothing.filter(c => c.data);
+    if (!faceSlot?.data || !poseSlot?.data || uploadedClothing.length === 0) {
+      setErrorMsg('얼굴/헤어, 포즈, 의류 아이템을 각각 1개 이상 업로드해 주세요.');
+      return;
+    }
+    if ([...slots, ...uploadedClothing].some(s => s.isProcessing || !s.description)) {
+      setErrorMsg('업로드 이미지 분석이 모두 완료된 후 생성해 주세요.');
+      return;
+    }
     setIsGenerating(true);
     setGenerationStatus('Preparing Session...');
     setMjPrompt(null);
+    setKlingPrompt(null);
     setResult(null);
     try {
-      const faceSlot = slots.find(s => s.id === 'face');
-      const poseSlot = slots.find(s => s.id === 'pose');
       const face = faceSlot?.data || '';
       const pose = poseSlot?.data || '';
       
@@ -159,6 +203,19 @@ export default function App() {
     }
   };
 
+  const handleGenerateKlingPrompt = async () => {
+    if (!result?.imageUrl) return;
+    setIsKlingLoading(true);
+    try {
+      setKlingPrompt(await generateKlingPromptFromImage(result.imageUrl));
+    } catch (err: any) {
+      const message = parseErrorMessage(err);
+      setErrorMsg(`Kling 프롬프트 생성 실패: ${message || '오류 발생'}`);
+    } finally {
+      setIsKlingLoading(false);
+    }
+  };
+
   const handleDownload = () => {
     if (!result?.imageUrl) return;
     const link = document.createElement('a');
@@ -169,7 +226,8 @@ export default function App() {
     document.body.removeChild(link);
   };
 
-  const fullMJ = mjPrompt ? `${mjPrompt.positive} --no ${mjPrompt.negative}` : "";
+  const fullMJ = mjPrompt?.positive || '';
+  const fullKling = klingPrompt?.prompt || '';
 
   if (apiStatus !== 'ready' && apiStatus !== 'checking') {
     return (
@@ -246,12 +304,12 @@ export default function App() {
         <section className="p-10 border-r border-zinc-900 space-y-12">
           <div className="space-y-6">
             <h2 className="text-[14px] font-black uppercase">References</h2>
-            <div className="grid grid-cols-2 gap-6">{slots.map(s => <ImageUpload key={s.id} {...s} onUpload={handleUpload} onDelete={(id) => setSlots(p => p.map(x => x.id === id ? {...x, data: null} : x))} />)}</div>
+            <div className="grid grid-cols-2 gap-6">{slots.map(s => <ImageUpload key={s.id} {...s} onUpload={handleUpload} onDelete={(id) => setSlots(p => p.map(x => x.id === id ? {...x, data: null, description: '', isProcessing: false} : x))} />)}</div>
           </div>
           
           <div className="space-y-6">
             <h2 className="text-[14px] font-black uppercase">Clothing Items</h2>
-            <div className="grid grid-cols-3 gap-4">{clothing.map(c => <ImageUpload key={c.id} {...c} onUpload={handleUpload} onDelete={(id) => setClothing(p => p.map(x => x.id === id ? {...x, data: null} : x))} />)}</div>
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-4">{clothing.map(c => <ImageUpload key={c.id} {...c} onUpload={handleUpload} onDelete={(id) => setClothing(p => p.map(x => x.id === id ? {...x, data: null, description: '', isProcessing: false} : x))} />)}</div>
           </div>
 
           <div className="space-y-6">
@@ -333,7 +391,7 @@ export default function App() {
 
           <div className="space-y-4">
             <div className="flex items-center justify-between">
-              <h3 className="text-[14px] font-black">Ai Generated Midjourney V7</h3>
+              <h3 className="text-[14px] font-black">5. AI Generated Midjourney</h3>
               {result && !isPromptLoading && !mjPrompt && (
                 <button 
                   id="generate-prompt-btn"
@@ -357,6 +415,38 @@ export default function App() {
               </div>
               <pre className="text-[12px] text-zinc-300 font-mono whitespace-pre-wrap leading-relaxed min-h-[60px]">
                 {isPromptLoading ? "Analyzing visual data..." : fullMJ || (result ? "Click generate button to create prompt." : "Awaiting results...")}
+              </pre>
+            </div>
+          </div>
+
+          <div className="space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-[14px] font-black">6. Kling Prompt</h3>
+              {result && !isKlingLoading && !klingPrompt && (
+                <button
+                  id="generate-kling-prompt-btn"
+                  type="button"
+                  onClick={handleGenerateKlingPrompt}
+                  className="bg-zinc-800 hover:bg-zinc-700 text-[11px] font-bold py-2 px-4 rounded-lg border border-zinc-700 transition-colors"
+                >
+                  Kling Omni 프롬프트 생성
+                </button>
+              )}
+            </div>
+            <div className="bg-[#020617] border border-zinc-900 rounded-xl p-6 relative">
+              <div className="flex justify-end mb-4 h-9">
+                {klingPrompt && (
+                  <button
+                    type="button"
+                    onClick={() => { navigator.clipboard.writeText(fullKling); setKlingCopySuccess(true); setTimeout(() => setKlingCopySuccess(false), 2000); }}
+                    className="w-[110px] h-full bg-[#19ad55] rounded-lg text-[12px] font-bold transition-all active:scale-95"
+                  >
+                    {klingCopySuccess ? 'Copied!' : 'Copy Prompt'}
+                  </button>
+                )}
+              </div>
+              <pre className="text-[12px] text-zinc-300 font-mono whitespace-pre-wrap leading-relaxed min-h-[60px]">
+                {isKlingLoading ? '4번 생성 결과 이미지를 분석해 Kling Omni용 프롬프트를 만드는 중...' : fullKling || (result ? '결과 이미지 기준 Kling Omni용 프롬프트를 생성할 수 있습니다.' : 'Awaiting results...')}
               </pre>
             </div>
           </div>
