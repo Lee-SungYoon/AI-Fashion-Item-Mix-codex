@@ -12,6 +12,9 @@ dist
 dist-ssr
 *.local
 
+# Legacy nested checkout kept outside the active repository
+AI-Fashion-Item-Mix-V2-main/
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json
