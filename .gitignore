@@ -11,9 +11,9 @@ node_modules
 dist
 dist-ssr
 *.local
-.env
-.env.*
-!.env.example
+
+# Legacy nested checkout kept outside the active repository
+AI-Fashion-Item-Mix-V2-main/
 
 # Editor directories and files
 .vscode/*
