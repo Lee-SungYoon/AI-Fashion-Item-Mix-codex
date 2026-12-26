@@ -20,3 +20,29 @@ body {
 /* Custom scrollbar hiding as used in index.html */
 ::-webkit-scrollbar { display: none; }
 * { -ms-overflow-style: none; scrollbar-width: none; }
+
+/* Codex shared UX baseline: keyboard focus, touch targets, and reduced motion. */
+:where(button, [role="button"]) {
+  min-inline-size: 44px;
+  min-block-size: 44px;
+  touch-action: manipulation;
+}
+:where(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), select, textarea) {
+  min-block-size: 44px;
+}
+:where(button, [role="button"], a[href], input, select, textarea, [tabindex]):focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 3px;
+}
+:where(button, [role="button"]):disabled {
+  cursor: not-allowed;
+}
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto !important; }
+  *, *::before, *::after {
+    scroll-behavior: auto !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

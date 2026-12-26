@@ -26,7 +26,7 @@
 - Tailwind CSS
 - OpenAI API (서버 프록시)
 
-분석·프롬프트 생성에는 `gpt-5.6-luna`, 이미지 생성·편집에는 `gpt-image-2.5-flare`를 사용합니다.
+분석·프롬프트 생성에는 `gpt-6-luna`, 이미지 생성·편집에는 `gpt-image-2.5-flare`를 사용합니다.
 
 ## 시작하기
 
